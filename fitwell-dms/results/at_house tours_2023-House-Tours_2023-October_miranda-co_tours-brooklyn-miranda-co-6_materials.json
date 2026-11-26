@@ -1,0 +1,62 @@
+[
+  {
+    "material": "Fabric/cloth",
+    "image_area_percent": 29.14
+  },
+  {
+    "material": "Paint/plaster/enamel",
+    "image_area_percent": 24.35
+  },
+  {
+    "material": "Carpet/rug",
+    "image_area_percent": 21.16
+  },
+  {
+    "material": "Glass",
+    "image_area_percent": 8.75
+  },
+  {
+    "material": "Photograph/painting",
+    "image_area_percent": 5.02
+  },
+  {
+    "material": "Wood",
+    "image_area_percent": 4.13
+  },
+  {
+    "material": "Foliage",
+    "image_area_percent": 3.24
+  },
+  {
+    "material": "Tile",
+    "image_area_percent": 2.19
+  },
+  {
+    "material": "Ceramic",
+    "image_area_percent": 0.92
+  },
+  {
+    "material": "Paper",
+    "image_area_percent": 0.56
+  },
+  {
+    "material": "Metal",
+    "image_area_percent": 0.31
+  },
+  {
+    "material": "Plastic, non-clear",
+    "image_area_percent": 0.14
+  },
+  {
+    "material": "Wicker",
+    "image_area_percent": 0.05
+  },
+  {
+    "material": "Mirror",
+    "image_area_percent": 0.02
+  },
+  {
+    "material": "Skin/lips",
+    "image_area_percent": 0.01
+  }
+]
