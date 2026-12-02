@@ -138,6 +138,17 @@ def sam3_surfaces(img, labels, names, prompts, device, min_area_pct, threshold):
                 found.append({"mask": m, "group": prompt.title(), "changeable": changeable, "score": float(sc)})
                 n += 1
         print(f"   SAM 3 · {prompt:18s} {n} found")
+    # close small gaps and ragged borders in each outline (stops the "staircase" and holes)
+    import cv2
+    kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    for f in found:
+        m = cv2.morphologyEx(f["mask"].astype(np.uint8), cv2.MORPH_CLOSE, kc)
+        n, lab, st, _ = cv2.connectedComponentsWithStats((1 - m).astype(np.uint8), 4)
+        for c in range(1, n):  # fill small holes inside the outline (not big ones: those are real objects)
+            x, y, ww, hh, a = st[c]
+            if a < 0.02 * m.sum() and x > 0 and y > 0 and x + ww < w and y + hh < h:
+                m[lab == c] = 1
+        f["mask"] = m.astype(bool)
     # paint big things first so smaller things in front of them win the overlapping pixels
     owner = np.full((h, w), -1, np.int32)
     for i in sorted(range(len(found)), key=lambda i: -found[i]["mask"].sum()):
@@ -381,7 +392,7 @@ def build_meshes(img, depth, surfaces, fov, step, edge_ratio, extend_pct, grazin
     meshes = []
     for i, s in enumerate(surfaces):
         own = sid == i
-        cells = own.copy()
+        cells = cv2.dilate(own.astype(np.uint8), np.ones((4 * step + 9, 4 * step + 9), np.uint8)).astype(bool)  # 3D reaches past the outline (outline itself unchanged), so the touch-up brush can add pixels
         if planar[i] and s["mask"].mean() > 0.05 and ext_px > 0:
             # extend big walls/floors behind objects standing in front of them
             dist = cv2.distanceTransform((~own).astype(np.uint8), cv2.DIST_L2, 5)
@@ -468,6 +479,67 @@ def planar_uv(pos, normal=None):
     return np.stack([(pos - centre) @ ax_u, (pos - centre) @ ax_v], 1).astype(np.float32)
 
 
+def guided_filter(I, p, r, eps):
+    """Edge-aware smoothing (He et al. 2010): the result follows the edges of guide image I."""
+    import cv2
+    box = lambda x: cv2.boxFilter(x, -1, (2 * r + 1, 2 * r + 1))
+    mI, mp = box(I), box(p)
+    a = (box(I * p) - mI * mp) / (box(I * I) - mI * mI + eps)
+    b = mp - a * mI
+    return box(a) * I + box(b)
+
+
+def save_id_map(img, built, out, image_path=None, max_side=2048):
+    """ids.png: which surface owns each pixel, at the photo's full resolution (value = surface id + 1).
+    The viewer cuts every surface along this outline, so edges are sharp instead of blocky."""
+    import cv2
+    full = ImageOps.exif_transpose(Image.open(image_path)) if image_path else img
+    sc = min(1.0, max_side / max(full.size))
+    W, H = round(full.width * sc), round(full.height * sc)
+    best = np.zeros((H, W), np.float32)
+    ids = np.zeros((H, W), np.uint8)
+    ids_v1 = np.zeros((H, W), np.uint8)   # previous rule (each outline cut at 50 %), kept for comparison
+    guide = np.asarray(full.convert("RGB").resize((W, H), Image.LANCZOS), np.float32) / 255
+    r = max(5, round(W / 200))  # how far an outline may move to reach a real edge
+    for k, (s_, _) in enumerate(built[:254]):
+        up = cv2.resize(s_["mask"].astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
+        up = cv2.GaussianBlur(up, (0, 0), r / 2)  # soft band around the rough outline…
+        # …that the guided filter snaps onto the real edges in the photo (per colour channel, averaged)
+        up = np.mean([guided_filter(guide[..., c], up, r, 1e-4) for c in range(3)], 0)
+        ids_v1[(up > 0.5) & (up >= best)] = k + 1
+        # new rule: each pixel goes to the surface most likely there (surfaces compared with each other),
+        # so where two outlines meet there is no strip that belongs to nobody
+        take = (up > 0.02) & (up > best)
+        ids[take] = k + 1
+        best[take] = up[take]
+    Image.fromarray(ids, "L").save(out / "ids.png")
+    Image.fromarray(ids_v1, "L").save(out / "ids_v1.png")
+
+
+def save_crops(img, built, out, image_path=None, per_surface=3):
+    """Up to 3 sharp square cut-outs from inside each surface, taken from the FULL-resolution photo,
+    for Fitwell's material search (room3d/fitwell_match.py)."""
+    import cv2
+    d = out / "crops"
+    d.mkdir(exist_ok=True)
+    for f in d.glob("*.jpg"):
+        f.unlink()
+    full = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB") if image_path else img
+    k_ = full.width / img.width
+    for k, (s_, _) in enumerate(built):
+        m = s_["mask"].astype(np.uint8)
+        for j in range(per_surface):
+            dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+            r = float(dist.max())
+            if r < 6:  # too thin to show its material
+                break
+            cy, cx = np.unravel_index(int(dist.argmax()), dist.shape)
+            half = r * 0.7  # square fully inside the surface
+            box = [int((cx - half) * k_), int((cy - half) * k_), int((cx + half) * k_), int((cy + half) * k_)]
+            full.crop(box).resize((224, 224), Image.LANCZOS).save(d / (f"{k}.jpg" if j == 0 else f"{k}_{j}.jpg"), quality=92)
+            cv2.circle(m, (int(cx), int(cy)), int(r * 1.2), 0, -1)  # next cut-out elsewhere on the surface
+
+
 # ------------------------------------------------------------------ main ---
 def build(image_path, out_root, size=512, fov=None, step=2, min_area=0.8, edge_ratio=1.25,
           geometry="moge", moge_model=MOGE_DEFAULT, depth_model="depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
@@ -548,9 +620,30 @@ def build(image_path, out_root, size=512, fov=None, step=2, min_area=0.8, edge_r
                      "size_m": m["size_m"], "normal": [round(v, 3) for v in m["normal"]],
                      "triangles": int(len(m["faces"]))})
 
+    # cushions belong to the sofa / armchair / chair / bed they sit on (so "whole sofa" includes its cushions)
+    import cv2 as _cv
+    FURN = ("sofa", "armchair", "chair", "bed", "couch")
+    for k, (s_, _) in enumerate(built):
+        g = s_.get("group", "").lower()
+        if "cushion" not in g and "pillow" not in g:
+            continue
+        a = s_["mask"].sum() or 1
+        best, bk = 0.0, None
+        for j, (t_, _) in enumerate(built):
+            if j == k or not any(f in t_.get("group", "").lower() for f in FURN):
+                continue
+            near = _cv.dilate(t_["mask"].astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool)
+            ov = (s_["mask"] & near).sum() / a
+            if ov > best:
+                best, bk = ov, j
+        if bk is not None and best > 0.3:
+            meta[k]["part_of"] = bk
+
     # 5 · files
     print("5/5 Writing files…")
     write_glb(out / "room.glb", meshes)
+    save_crops(img, built, out, image_path)  # for room3d/fitwell_match.py
+    save_id_map(img, built, out, image_path)  # sharp outlines for the viewer
     np.save(out / "depth.npy", depth.astype(np.float16))
     dv = (depth - depth.min()) / (np.ptp(depth) + 1e-6)
     Image.fromarray((255 - dv * 255).astype(np.uint8)).save(out / "depth.png")
@@ -560,7 +653,7 @@ def build(image_path, out_root, size=512, fov=None, step=2, min_area=0.8, edge_r
     for s_, _ in built:
         seg[s_["mask"]] = rng.integers(60, 240, 3)
     Image.blend(img, Image.fromarray(seg), 0.5).save(out / "surfaces.jpg", quality=90)
-    info = {"kind": "photo", "image": "photo.jpg", "fov_deg": round(float(fov), 2), "aspect": round(img.width / img.height, 4),
+    info = {"kind": "photo", "image": "photo.jpg", "ids": "ids.png", "fov_deg": round(float(fov), 2), "aspect": round(img.width / img.height, 4),
             "models": used, "median_depth_m": round(float(np.median(depth)), 2), "surfaces": meta}
     world = out / "world" / "world.json"
     if world.exists():
@@ -577,7 +670,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
     ap.add_argument("--out", default=str(HERE / "outputs"))
-    ap.add_argument("--size", type=int, default=512, help="working resolution (longest side)")
+    ap.add_argument("--size", type=int, default=896, help="working resolution (longest side)")
     ap.add_argument("--geometry", choices=["moge", "depth-anything"], default="moge")
     ap.add_argument("--moge-model", default=MOGE_DEFAULT,
                     help="default: vitl (best) on an NVIDIA GPU, vits (light) on a CPU; or Ruicheng/moge-2-vitb-normal")
@@ -587,9 +680,9 @@ if __name__ == "__main__":
     ap.add_argument("--fov", type=float, default=None, help="override the camera field of view (degrees)")
     ap.add_argument("--step", type=int, default=2, help="mesh detail: 1 = every pixel, 4 = lighter")
     ap.add_argument("--min-area", type=float, default=0.8, help="smallest surface, %% of the photo")
-    ap.add_argument("--edge", type=float, default=1.25, help="cut furniture meshes where depth jumps more than this ratio")
+    ap.add_argument("--edge", type=float, default=4.0, help="cut furniture meshes where depth jumps more than this ratio")
     ap.add_argument("--extend", type=float, default=0, help="continue walls/floor behind furniture (%% of photo, e.g. 25); off by default because the photo view never shows it")
-    ap.add_argument("--grazing", type=float, default=78, help="remove furniture triangles seen more edge-on than this angle (lower = cleaner, more holes; 0 = off)")
+    ap.add_argument("--grazing", type=float, default=0, help="remove furniture triangles seen more edge-on than this angle (lower = cleaner, more holes; 0 = off)")
     ap.add_argument("--depth-model", default="depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf")
     a = ap.parse_args()
     build(a.image, a.out, a.size, a.fov, a.step, a.min_area, a.edge, a.geometry, a.moge_model, a.depth_model,

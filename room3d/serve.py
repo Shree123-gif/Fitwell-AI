@@ -38,7 +38,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_message(self, fmt, *args):
-        if "/api/" in (args[0] if args else ""):
+        if "/api/" in (str(args[0]) if args else ""):
             super().log_message(fmt, *args)
 
     def send_json(self, obj, code=200):
@@ -71,6 +71,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         try:
             if url.path == "/api/detect":
                 return self.detect(body, q)
+            if url.path == "/api/save_ids":  # touch-up brush: corrected surface outlines of a photo room
+                room = (q.get("room") or [""])[0]
+                d = (OUT / room).resolve()
+                if d.parent != OUT.resolve() or not (d / "surfaces.json").exists() or not body.startswith(b"\x89PNG"):
+                    return self.send_json({"error": "bad room or image"}, 400)
+                (d / "ids.png").write_bytes(body)
+                return self.send_json({"ok": True})
             if url.path == "/api/save":
                 data = json.loads(body)
                 name = slug(data.get("name"))
